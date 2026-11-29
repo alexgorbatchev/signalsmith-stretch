@@ -124,16 +124,19 @@ function createWindowedSource(spec) {
 			});
 			return {value: {generation, residentFrames}, transfer: [...new Set(transfer)]};
 		},
-		read(start, output, loop = null) {
+		// Fills `count` analysis frames from `offset`; the transport joins spans
+		// read under different loop settings into one analysis window.
+		read(start, output, loop = null, offset = 0, count = output[0]?.length - offset) {
 			if (!Number.isFinite(start) || output.length !== description.channels
+				|| !integer(offset) || !integer(count) || offset + count > output[0].length
 				|| !output.every(channel => channel instanceof Float32Array && channel.length === output[0].length)
 				|| (loop && (!Number.isFinite(loop.start) || !Number.isFinite(loop.end)
 					|| loop.start < 0 || Math.ceil(loop.end) > (lengthFrames ?? provenFrames) || loop.end <= loop.start))) {
 				throw new RangeError('Invalid analysis range');
 			}
 			let missingStart = null;
-			for (let index = 0; index < output[0].length; ++index) {
-				const position = wrap(start + index, loop);
+			for (let index = offset; index < offset + count; ++index) {
+				const position = wrap(start + index - offset, loop);
 				const first = Math.floor(position), fraction = position - first;
 				const second = Math.floor(wrap(first + 1, loop));
 				const left = within(first) ? find(first) : null;

@@ -124,16 +124,27 @@ command in the same quantum have `superseded: true` and a null effective frame;
 their observation describes the quantum's final accepted state. Spectral
 automation has a finite analysis window; an effective frame is not an
 instantaneous hard pitch/rate switch. Discontinuous seeks reset and reprime the
-DSP; no old-source output is presented during preparation. Continuous loops and
-rate changes retain DSP history.
+DSP; no old-source output is presented during preparation. Continuous loops,
+loop changes and rate changes retain DSP history.
 
 `state` distinguishes `processingSourceFrame`, `acceptedRate`, and
 `acceptedSemitones` from the output's `sourceFrame`, `outputRate`, `validFrom` and
 `validTo`. An unavailable `sourceFrame` is `null`. `nextSourceFrame` is the last
 valid emitted source boundary and advances only while valid output is emitted,
 including a pending tail; it freezes after that tail.
-Processing positions wrap inside the accepted loop, including analysis pre/post-roll
-across either boundary and multiple wraps per quantum. Output positions retain the
+Processing positions wrap inside the accepted loop, including the analysis
+lookahead across its end and multiple wraps per quantum. The analysis lookback is
+the source that was processed, across every loop change. After `loop: null` it
+remains the loop pass just played until the analysis window has moved past it,
+and after a loop is set during playback it remains the source before the loop
+until the first wrap. Neither change reads source outside the ranges already
+retained, so both continue without a gap, and `retain` lists every range of that
+window. A loop change accepted after the position passed the loop end, before it
+wrapped, continues from the wrapped position, as the same change one quantum
+later does: the lookahead already analysed held the loop start there.
+After a seek, pause, underrun or forward frame gap the DSP holds no processed
+source, and the lookback follows the accepted loop: its end for a looped
+position, the preceding source otherwise. Output positions retain the
 loop of their delayed output segment, including after a different loop or loop exit
 has been accepted. Natural end clips against each delayed
 output segment's own rate and loop, rather than current processing settings, and

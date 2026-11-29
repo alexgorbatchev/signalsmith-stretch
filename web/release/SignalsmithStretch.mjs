@@ -144,16 +144,19 @@ function createWindowedSource(spec) {
 			});
 			return {value: {generation, residentFrames}, transfer: [...new Set(transfer)]};
 		},
-		read(start, output, loop = null) {
+		// Fills `count` analysis frames from `offset`; the transport joins spans
+		// read under different loop settings into one analysis window.
+		read(start, output, loop = null, offset = 0, count = output[0]?.length - offset) {
 			if (!Number.isFinite(start) || output.length !== description.channels
+				|| !integer(offset) || !integer(count) || offset + count > output[0].length
 				|| !output.every(channel => channel instanceof Float32Array && channel.length === output[0].length)
 				|| (loop && (!Number.isFinite(loop.start) || !Number.isFinite(loop.end)
 					|| loop.start < 0 || Math.ceil(loop.end) > (lengthFrames ?? provenFrames) || loop.end <= loop.start))) {
 				throw new RangeError('Invalid analysis range');
 			}
 			let missingStart = null;
-			for (let index = 0; index < output[0].length; ++index) {
-				const position = wrap(start + index, loop);
+			for (let index = offset; index < offset + count; ++index) {
+				const position = wrap(start + index - offset, loop);
 				const first = Math.floor(position), fraction = position - first;
 				const second = Math.floor(wrap(first + 1, loop));
 				const left = within(first) ? find(first) : null;
@@ -318,6 +321,33 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 	let outputObserver = null;
 	let historyObserver = null;
 	let metronome = null, pendingMetronome = null, click = null, previousOutput = null;
+	// The DSP's analysis window looks behind the processing position. That
+	// lookback is the source that was processed, not what the accepted loop
+	// would place there: `consumed` counts the source frames processed since
+	// the loop setting last changed, and `trail` holds the settings before it,
+	// newest first, each with the position it stopped at. Without a trail the
+	// lookback follows the accepted loop, as after a seek.
+	let trail = [], consumed = Infinity;
+	const forget = () => {
+		trail.length = 0;
+		consumed = Infinity;
+	};
+	const sameLoop = (a, b) => a === b || Boolean(a && b && a.start === b.start && a.end === b.end);
+	// Spans of the analysis window, each read under one loop setting.
+	const analysis = (position, loop, length, inputLatency) => {
+		const spans = [];
+		let end = length, anchor = position, behind = consumed;
+		for (let index = 0; ; ++index) {
+			const first = Math.max(0, Math.min(end, Math.ceil(length - inputLatency - behind)));
+			if (first < end) spans.push({start: anchor + inputLatency - length + first, offset: first, count: end - first, loop});
+			end = first;
+			if (!end) return spans;
+			const previous = trail[index];
+			anchor = previous.position + behind;
+			loop = previous.loop;
+			behind += previous.consumed;
+		}
+	};
 	// Compact tempo regions avoid a per-beat allocation for long sources. Each
 	// region owns its first beat and excludes its end; gaps contain no beats.
 	const checkedMetronome = message => {
@@ -556,6 +586,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 				// Reprime from the last actually presented source boundary, then
 				// apply queued controls normally (an explicit seek may override it).
 				wasm._reset();
+				forget();
 				state.position = presentedPosition;
 				outputTimeline = [];
 				drain = null;
@@ -570,21 +601,37 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 			while (commands.length && commands[0].atFrame <= frame) {
 				const command = commands.shift();
 				const position = command.seek ? command.state.position
-					: !command.state.active ? presentedPosition : state.position;
+					: !command.state.active ? presentedPosition : wrap(state.position, state.loop);
+				const previous = state;
 				state = {...command.state, position};
 				if (command.seek || !state.active) {
 					click = previousOutput = null;
 					wasm._reset();
+					forget();
 					outputTimeline = [];
 					drain = null;
 					presentedPosition = position;
+				} else if (!sameLoop(previous.loop, state.loop)) {
+					// A setting that processed nothing leaves no audio behind it.
+					if (consumed > 0) {
+						trail.unshift({loop: previous.loop, position, consumed});
+						// The oldest setting stands for everything before it.
+						if (trail.length > 16) trail.length = 16;
+						trail.at(-1).consumed = Infinity;
+					}
+					consumed = 0;
 				}
 				applied.push(command);
 			}
 			const loop = state.loop;
 			const position = wrap(state.position, loop);
 			const active = state.active && (loop || source.lengthFrames === null || presentedPosition < source.lengthFrames);
-			const missing = active && !drain ? source.read(position + inputLatency - input[0].length, input, loop) : null;
+			let missing = null;
+			if (active && !drain) {
+				for (const span of analysis(position, loop, input[0].length, inputLatency)) {
+					missing ??= source.read(span.start, input, span.loop, span.offset, span.count);
+				}
+			}
 			let nextStatus = !active ? 'paused' : missing ? sourceFailed ? 'source-error' : 'underrun' : 'preparing';
 			const silenceStatus = !active ? 'paused' : missing || drain ? sourceFailed ? 'source-error' : 'underrun' : 'preparing';
 			let validFrom = output[0].length;
@@ -599,6 +646,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 			if (missing && !drain && outputTimeline.length && status === 'playing') {
 				// Flush once: the native flush resets DSP history after exporting its tail.
 				wasm._flush(outputLatency);
+				forget();
 				const memory = wasm.exports ? wasm.exports.memory.buffer : wasm.HEAP8.buffer;
 				const base = input[0].byteOffset + input[0].length * spec.channels * 4;
 				drain = {offset: 0, channels: Array.from({length: spec.channels}, (_, channel) =>
@@ -625,6 +673,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 			} else if (!active || missing) {
 				output.forEach(channel => channel.fill(0));
 				if (status === 'playing' || status === 'preparing') wasm._reset();
+				forget();
 				state.position = presentedPosition;
 				outputTimeline = [];
 			} else {
@@ -641,6 +690,11 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 					validTo = present(frame, output[0].length, validFrom, outputSegments);
 				}
 				state.position = position + output[0].length * state.rate;
+				consumed += output[0].length * state.rate;
+				// Settings behind the whole lookback can no longer be read.
+				let behind = consumed, kept = 0;
+				while (kept < trail.length && behind < input[0].length - inputLatency) behind += trail[kept++].consumed;
+				trail.length = kept;
 			}
 			// Leave room for a complete incoming page as well as mandatory
 			// analysis history. Filling the entire remaining horizon causes
@@ -652,7 +706,8 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 				if (!needKey) {
 					needKey = key;
 					send('need', {range: needed, renderFrame: frame, processingSourceFrame: position,
-						required: Boolean(missing), retain: source.ranges(position + inputLatency - input[0].length, input[0].length + 1, loop)});
+						required: Boolean(missing), retain: analysis(position, loop, input[0].length, inputLatency)
+							.flatMap(span => source.ranges(span.start, span.count + 1, span.loop))});
 				}
 			}
 			const observation = {renderFrame: frame, renderedThroughFrame: frame + output[0].length,

@@ -92,6 +92,21 @@ test('analysis history wraps before the loop head and repeatedly across a short 
 	assert.deepEqual(Array.from(output[0]), [2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1]);
 });
 
+test('an analysis span fills only its own frames, so spans under different loops join in one window', () => {
+	const source = createSource(spec);
+	source.add('track-1', 10, [Float32Array.from([1, 2, 3, 4, 5, 6])]);
+	const output = [new Float32Array(8).fill(9)];
+	// Lookback from the loop 10-14 that was played, then unlooped source from 12.
+	assert.equal(source.read(12, output, {start: 10, end: 14}, 0, 4), null);
+	assert.deepEqual(Array.from(output[0]), [3, 4, 1, 2, 9, 9, 9, 9]);
+	assert.equal(source.read(12, output, null, 4, 4), null);
+	assert.deepEqual(Array.from(output[0]), [3, 4, 1, 2, 3, 4, 5, 6]);
+	assert.deepEqual(source.read(14, output, null, 4, 4), {start: 16, end: 26});
+	for (const [offset, count] of [[-1, 4], [.5, 4], [4, 5], [0, 1.5]]) {
+		assert.throws(() => source.read(12, output, null, offset, count), {message: 'Invalid analysis range'});
+	}
+});
+
 test('fractional boundaries interpolate source frames and wrap the interpolation neighbour', () => {
 	const source = createSource(spec);
 	source.add('track-1', 10, [Float32Array.from([0, 10, 20, 30])]);
