@@ -1,7 +1,7 @@
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {runInThisContext} from 'node:vm';
+import {runInNewContext, runInThisContext} from 'node:vm';
 import {test} from 'node:test';
 
 const createSource = runInThisContext(readFileSync(new URL('../windowed-source.js', import.meta.url), 'utf8') + '\ncreateWindowedSource', {filename: fileURLToPath(new URL("../windowed-source.js", import.meta.url))});
@@ -120,4 +120,33 @@ test('source generation, overlapping windows and damaged PCM are rejected withou
 	assert.equal(source.read(10, output), null);
 	assert.deepEqual(Array.from(output[0]), [1, 2]);
 	assert.equal(source.residentFrames, 2);
+});
+
+test('a fractional loop end requests whole frames with and without a later window', () => {
+	const loop = {start: 2.25, end: 14.96875};
+	const source = createSource({...spec, lengthFrames: null});
+	source.add('track-1', 0, [new Float32Array(8)]);
+	assert.deepEqual(source.missing(4, 8, loop), {start: 8, end: 15});
+	source.add('track-1', 20, [new Float32Array(4)]);
+	assert.deepEqual(source.missing(4, 8, loop), {start: 8, end: 15});
+});
+
+const prefetch = (loop, windows, start, length) => JSON.parse(JSON.stringify(runInNewContext(
+	`${readFileSync(new URL('../windowed-source.js', import.meta.url), 'utf8')}
+	const source = createWindowedSource({generation: 'track-1', sampleRate: 48000, channels: 1, lengthFrames: null, capacityFrames: 200000});
+	for (const [start, end] of windows) source.add('track-1', start, [new Float32Array(end - start)]);
+	source.missing(start, length, loop)`, {windows, loop, start, length, Float32Array, ArrayBuffer}, {timeout: 2000})));
+
+test('prefetch across a fractional loop end terminates and finds the loop head', () => {
+	// Rounding leaves 1.5e-11 source frames before this end: too little to advance the request.
+	const loop = {start: 118368.23055024554, end: 166368.23055024556};
+	assert.equal(prefetch(loop, [[118268, 228268]], 166368.23055024553, 9934.801495602645), null);
+	assert.deepEqual(prefetch(loop, [[131000, 191000]], 166368.23055024553, 9934.801495602645), {start: 118368, end: 131000});
+});
+
+test('prefetch steps over a window edge that wraps back below itself', () => {
+	const loop = {start: 205533.23903124998, end: 301533.23903125};
+	const windows = [[191999, 215999], [215999, 239999], [239999, 263999], [301533, 325533]];
+	assert.equal(prefetch(loop, windows, 211839.99999999997 + 2880, 45119), null);
+	assert.deepEqual(prefetch(loop, windows, 225000, 45119), {start: 263999, end: 301533});
 });

@@ -17,9 +17,12 @@ function createWindowedSource(spec) {
 		}
 	};
 	const within = frame => frame >= 0 && (lengthFrames === null || frame < lengthFrames);
-	const wrap = (frame, loop) => loop
-		? loop.start + ((frame - loop.start) % (loop.end - loop.start) + loop.end - loop.start) % (loop.end - loop.start)
-		: frame;
+	const wrap = (frame, loop) => {
+		if (!loop) return frame;
+		const position = loop.start + ((frame - loop.start) % (loop.end - loop.start) + loop.end - loop.start) % (loop.end - loop.start);
+		// Rounding can carry a position just before the end onto it.
+		return position < loop.end ? position : loop.start;
+	};
 	const find = frame => {
 		let low = 0, high = windows.length;
 		while (low < high) {
@@ -56,17 +59,15 @@ function createWindowedSource(spec) {
 				start = loop.start;
 				length = loop.end - loop.start;
 			}
-			let remaining = length;
+			// Wrap once, then step between exact window and loop edges. Wrapping
+			// an edge again, or adding a rounding-sized remainder, can leave the
+			// position unchanged and never terminate.
+			let position = wrap(start, loop);
+			let remaining = length + Math.min(0, position);
+			position = Math.max(0, position);
 			while (remaining > 0) {
-				const position = wrap(start, loop);
 				const frame = Math.floor(position);
 				const boundary = loop ? loop.end : lengthFrames ?? position + Math.max(1, Math.floor(description.capacityFrames / 2));
-				if (position < 0) {
-					const count = Math.min(remaining, -position);
-					remaining -= count;
-					start += count;
-					continue;
-				}
 				if (lengthFrames !== null && frame >= lengthFrames) return null;
 				const window = find(frame);
 				if (!window) {
@@ -75,11 +76,11 @@ function createWindowedSource(spec) {
 					// A tiny advancing horizon otherwise creates one PCM window per
 					// quantum. Never extend through an already owned window.
 					return {start: frame, end: Math.min(Math.ceil(boundary),
-						next ? next.start : boundary, frame + Math.max(1, Math.floor(description.capacityFrames / 2)))};
+						next ? next.start : Infinity, frame + Math.max(1, Math.floor(description.capacityFrames / 2)))};
 				}
-				const count = Math.min(remaining, window.end - position, boundary - position);
-				remaining -= count;
-				start += count;
+				const edge = Math.min(window.end, boundary);
+				remaining -= edge - position;
+				position = loop && edge === boundary ? loop.start : edge;
 			}
 			return null;
 		},
