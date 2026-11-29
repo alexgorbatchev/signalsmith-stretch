@@ -16,11 +16,17 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 	// would place there: `consumed` counts the source frames processed since
 	// the loop setting last changed, and `trail` holds the settings before it,
 	// newest first, each with the position it stopped at. Without a trail the
-	// lookback follows the accepted loop, as after a seek.
-	let trail = [], consumed = Infinity;
+	// lookback follows the accepted loop, as after a seek. The trail keeps 16
+	// settings: more loop changes than that inside one lookback (control
+	// automation, not a person) read the oldest kept setting for everything
+	// before it. `primed` is false until the DSP has processed since its last
+	// reset; `settled` is the loop of the last rendered quantum, the one a
+	// position carried into the next quantum belongs to.
+	let trail = [], consumed = Infinity, primed = false, settled = null;
 	const forget = () => {
 		trail.length = 0;
 		consumed = Infinity;
+		primed = false;
 	};
 	const sameLoop = (a, b) => a === b || Boolean(a && b && a.start === b.start && a.end === b.end);
 	// Spans of the analysis window, each read under one loop setting.
@@ -290,10 +296,14 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 			const applied = [];
 			while (commands.length && commands[0].atFrame <= frame) {
 				const command = commands.shift();
+				// The position wraps under the loop that rendered it. A loop
+				// overtaken by a later command in this quantum processed nothing
+				// and must not move it; neither must the loop of a seek.
 				const position = command.seek ? command.state.position
-					: !command.state.active ? presentedPosition : wrap(state.position, state.loop);
+					: !command.state.active ? presentedPosition : wrap(state.position, settled);
 				const previous = state;
 				state = {...command.state, position};
+				if (command.seek) settled = null;
 				if (command.seek || !state.active) {
 					click = previousOutput = null;
 					wasm._reset();
@@ -301,7 +311,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 					outputTimeline = [];
 					drain = null;
 					presentedPosition = position;
-				} else if (!sameLoop(previous.loop, state.loop)) {
+				} else if (primed && !sameLoop(previous.loop, state.loop)) {
 					// A setting that processed nothing leaves no audio behind it.
 					if (consumed > 0) {
 						trail.unshift({loop: previous.loop, position, consumed});
@@ -313,14 +323,13 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 				}
 				applied.push(command);
 			}
-			const loop = state.loop;
+			const loop = settled = state.loop;
 			const position = wrap(state.position, loop);
 			const active = state.active && (loop || source.lengthFrames === null || presentedPosition < source.lengthFrames);
-			let missing = null;
+			let missing = null, spans = null;
 			if (active && !drain) {
-				for (const span of analysis(position, loop, input[0].length, inputLatency)) {
-					missing ??= source.read(span.start, input, span.loop, span.offset, span.count);
-				}
+				spans = analysis(position, loop, input[0].length, inputLatency);
+				for (const span of spans) missing ??= source.read(span.start, input, span.loop, span.offset, span.count);
 			}
 			let nextStatus = !active ? 'paused' : missing ? sourceFailed ? 'source-error' : 'underrun' : 'preparing';
 			const silenceStatus = !active ? 'paused' : missing || drain ? sourceFailed ? 'source-error' : 'underrun' : 'preparing';
@@ -381,6 +390,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 				}
 				state.position = position + output[0].length * state.rate;
 				consumed += output[0].length * state.rate;
+				primed = true;
 				// Settings behind the whole lookback can no longer be read.
 				let behind = consumed, kept = 0;
 				while (kept < trail.length && behind < input[0].length - inputLatency) behind += trail[kept++].consumed;
@@ -396,7 +406,8 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 				if (!needKey) {
 					needKey = key;
 					send('need', {range: needed, renderFrame: frame, processingSourceFrame: position,
-						required: Boolean(missing), retain: analysis(position, loop, input[0].length, inputLatency)
+						// The window this quantum read, or the one a reset DSP reads next.
+						required: Boolean(missing), retain: (spans && !missing ? spans : analysis(position, loop, input[0].length, inputLatency))
 							.flatMap(span => source.ranges(span.start, span.count + 1, span.loop))});
 				}
 			}
