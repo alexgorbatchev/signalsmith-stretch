@@ -50,7 +50,7 @@ The build deliberately reuses checked-in WASM. Read [UPSTREAM.md](UPSTREAM.md) b
 
 - Before retrying, query npm for partial success. Published versions are immutable; changes to an already-published package require a new version.
 - For OIDC failures, check the exact owner, repository, workflow filename, environment, publish permission, configuration expiry, and `id-token: write` permission. Never commit tokens or credentials.
-- Use existing authorization for routine task-owned commits and pushes. Do not publish release tags, GitHub Releases, npm packages, or production deployments without explicit user authorization for that publication. Once authorized, proceed without repeated confirmation.
+- Use existing authorization for routine task-owned commits and pushes. Stable releases that a consumer needs are authorized standing: once the change is independently reviewed and the required checks pass, publish the tag, GitHub Release and npm package without asking again. Ask before any other publication, such as a prerelease, an adopted upstream baseline or a production deployment.
 - If account access or interactive authentication is missing, report the exact required user action and continue independent preparation. Do not claim a dry-run or passing tests proves publication.
 
 ## Behavior-change testing
