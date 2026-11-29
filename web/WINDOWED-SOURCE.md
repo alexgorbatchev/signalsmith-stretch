@@ -212,8 +212,13 @@ A callback that reports the same frame as the previous callback renders the next
 quantum, beginning at the exclusive committed boundary. Chromium renders each
 callback once but leaves the AudioWorklet frame unchanged when the control
 thread holds the graph lock, for example during `getOutputTimestamp()` or node
-collection. Output, history, controls and metronome continue without a gap, and
-the next true frame meets the committed boundary.
+collection. When the host ran one new contiguous quantum per callback, output,
+history, controls and metronome continue without a gap, and the next fresh frame
+meets the committed boundary. A genuinely duplicated quantum, or a second
+callback reporting the same regressed frame, cannot be told from a stale clock
+here: the processor provisionally advances and commits the inferred interval, then
+writes zeros for fresh reports behind that boundary until the host clock catches
+up. It cannot retract committed history or a control it already applied.
 
 If a host callback reports a different frame inside an already committed native
 render interval, the processor writes zeros for that callback without consuming
