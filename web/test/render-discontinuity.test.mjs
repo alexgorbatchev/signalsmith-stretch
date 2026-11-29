@@ -20,13 +20,42 @@ async function playing(h, command = {}) {
 }
 const silent = output => assert.ok(output.every(channel => channel.every(value => value === 0)));
 
+const clone = output => output.map(channel => channel.slice());
 for (const outputHistory of [spec.outputHistory, undefined]) {
-	test(`stale and overlapping native frames preserve real WASM state, history ${Boolean(outputHistory)}`, async () => {
+	for (const repeats of [1, 3]) test(`a host clock left ${repeats} quanta behind keeps rendering new audio, history ${Boolean(outputHistory)}`, async () => {
+		const h = await openHarness({...spec, outputHistory}), peer = await openHarness({...spec, outputHistory});
+		try {
+			const loop = {start: 4000, end: 9000};
+			await playing(h, {loop}); await playing(peer, {loop});
+			// The callback renders its own new quantum; only the reported frame is old.
+			const reported = h.frame - 128;
+			for (let i = 0; i < repeats; i++) {
+				const expected = clone(peer.render());
+				assert.deepEqual(h.render(reported, 128, .75), expected);
+				assert.ok(expected[0].some(value => Math.abs(value) > .1));
+				assert.deepEqual(h.lastRender.observation, peer.lastRender.observation);
+			}
+			// The host reports its true frame again: no gap follows.
+			for (let i = 0; i < 60; i++) {
+				const frame = peer.frame;
+				const expected = clone(peer.render());
+				assert.deepEqual(h.render(frame), expected);
+				assert.deepEqual(h.lastRender.observation, peer.lastRender.observation);
+			}
+			if (outputHistory) {
+				const reply = await h.send('observe-history', {fromFrame: 0}, 'output-history');
+				assert.equal(reply.truncatedBeforeFrame, null);
+				assert.deepEqual(decode(reply), decode(await peer.send('observe-history', {fromFrame: 0}, 'output-history')));
+			}
+		} finally { h.close(); peer.close(); }
+	});
+
+	test(`overlapping native frames preserve real WASM state, history ${Boolean(outputHistory)}`, async () => {
 		const h = await openHarness({...spec, outputHistory}), peer = await openHarness({...spec, outputHistory});
 		try {
 			await playing(h); await playing(peer);
 			const frontier = h.frame;
-			for (const frame of [frontier - 128, frontier - 64, frontier - 256]) {
+			for (const frame of [frontier - 64, frontier - 256]) {
 				silent(h.render(frame, 128, .75));
 				assert.equal(h.lastRender.skipped, true);
 			}
@@ -39,7 +68,38 @@ for (const outputHistory of [spec.outputHistory, undefined]) {
 	});
 }
 
-test('stale callback leaves native command, metronome and observation credits pending until a real new interval', async () => {
+test('a repeated host frame that renders no new interval still costs one quantum, not a restart', async () => {
+	const h = await openHarness(spec), peer = await openHarness(spec);
+	try {
+		await playing(h); await playing(peer);
+		const frontier = h.frame;
+		assert.deepEqual(h.render(frontier - 128), clone(peer.render()));
+		silent(h.render(frontier, 128, .75));
+		assert.equal(h.lastRender.skipped, true);
+		for (let i = 0; i < 60; i++) {
+			const frame = peer.frame;
+			const expected = clone(peer.render());
+			assert.deepEqual(h.render(frame), expected);
+		}
+	} finally { h.close(); peer.close(); }
+});
+
+test('a real gap behind a stale host clock is still recovered once the clock catches up', async () => {
+	const h = await openHarness(spec);
+	try {
+		await playing(h);
+		const reported = h.frame - 128, through = h.frame + 128;
+		h.render(reported);
+		const anchor = h.lastRender.observation.nextSourceFrame;
+		silent(h.render(through + 1024));
+		for (let i = 0; i < 40 && h.lastRender.observation.sourceFrame === null; i++) h.render();
+		assert.equal(h.lastRender.observation.sourceFrame, anchor);
+		const reply = await h.send('observe-history', {fromFrame: 0}, 'output-history');
+		assert.equal(reply.truncatedBeforeFrame, through + 1024);
+	} finally { h.close(); }
+});
+
+test('overlapping callback leaves native command, metronome and observation credits pending until a real new interval', async () => {
 	const h = await openHarness(spec);
 	try {
 		await playing(h);
@@ -50,7 +110,7 @@ test('stale callback leaves native command, metronome and observation credits pe
 		await h.send('observe-output', {}, 'observation-queued');
 		await h.flush();
 		const start = h.messages.length;
-		silent(h.render(frontier - 128, 128, .75));
+		silent(h.render(frontier - 64, 128, .75));
 		await h.flush();
 		assert.deepEqual(h.messages.slice(start).filter(message => message.type !== 'harness-barrier'), []);
 		silent(h.render(frontier));
@@ -115,7 +175,7 @@ test('forward gap applies a queued explicit seek after resetting to the last pre
 	} finally { h.close(); }
 });
 
-test('stale callback preserves an already audible metronome tail without advancing or replaying its beat', async () => {
+test('overlapping callback preserves an already audible metronome tail without advancing or replaying its beat', async () => {
 	const h = await openHarness(spec), peer = await openHarness(spec);
 	try {
 		for (const target of [h, peer]) {
@@ -132,7 +192,7 @@ test('stale callback preserves an already audible metronome tail without advanci
 		}
 		assert.equal(heard, true);
 		const frontier = h.frame;
-		silent(h.render(frontier - 128, 128, .75));
+		silent(h.render(frontier - 64, 128, .75));
 		const expected = peer.render();
 		assert.ok(expected[0].some(value => value !== 0), 'peer still contains the actual click tail');
 		assert.deepEqual(h.render(frontier), expected);
@@ -165,6 +225,7 @@ test('native discontinuities preserve the outstanding PCM request until its real
 		const need = h.messages.find(message => message.type === 'need');
 		assert.ok(need);
 		silent(h.render(0, 128, .75));
+		silent(h.render(64, 128, .75));
 		silent(h.render(1024));
 		for (let i = 0; i < 4; i++) h.render();
 		await h.flush();
@@ -177,7 +238,7 @@ test('native discontinuities preserve the outstanding PCM request until its real
 	} finally { h.close(); }
 });
 
-test('real AudioWorklet processor keeps returning true and silences a duplicate host frame before recovering', async () => {
+test('real AudioWorklet processor keeps audible output across a host clock that repeats a frame', async () => {
 	const host = await openProcessor();
 	try {
 		// attachSource accepts a native transferred MessagePort; use the same
@@ -203,12 +264,14 @@ test('real AudioWorklet processor keeps returning true and silences a duplicate 
 			host.context.currentTime = host.context.currentFrame / spec.sampleRate;
 			const stale = new Float32Array(128).fill(.75);
 			assert.equal(host.processor.process([], [[stale]], {}), true);
-			silent([stale]);
+			assert.ok(stale.some(value => Math.abs(value) > .1));
 			host.context.currentFrame = frontier;
-			host.context.currentTime = frontier / spec.sampleRate;
-			const recovered = new Float32Array(128);
-			assert.equal(host.processor.process([], [[recovered]], {}), true);
-			assert.ok(recovered.some(value => Math.abs(value) > .1));
+			for (let i = 0; i < 60; i++) {
+				host.advance();
+				const output = new Float32Array(128);
+				assert.equal(host.processor.process([], [[output]], {}), true);
+				assert.ok(output.some(value => Math.abs(value) > .1));
+			}
 		} finally { port2.close(); }
 	} finally { host.close(); }
 });

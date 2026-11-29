@@ -208,11 +208,18 @@ credit with `source_closed`. A suspended context creates no history or fabricate
 progress; its request can remain pending until resume, cancellation or closure.
 Actual browser port delivery during suspension requires platform qualification.
 
-If a host callback repeats or overlaps an already committed native render
-interval, the processor writes zeros for that callback without consuming PCM,
-advancing DSP or metronome state, applying controls, or settling observations.
-The next callback beginning at the exclusive committed boundary proceeds
-normally. This guard also applies when output history is disabled.
+A callback that reports the same frame as the previous callback renders the next
+quantum, beginning at the exclusive committed boundary. Chromium renders each
+callback once but leaves the AudioWorklet frame unchanged when the control
+thread holds the graph lock, for example during `getOutputTimestamp()` or node
+collection. Output, history, controls and metronome continue without a gap, and
+the next true frame meets the committed boundary.
+
+If a host callback reports a different frame inside an already committed native
+render interval, the processor writes zeros for that callback without consuming
+PCM, advancing DSP or metronome state, applying controls, or settling
+observations. The next callback beginning at the exclusive committed boundary
+proceeds normally. Both rules also apply when output history is disabled.
 
 A forward native frame gap discards delayed DSP output and metronome tails,
 then prepares again from the last actually presented source boundary. Queued

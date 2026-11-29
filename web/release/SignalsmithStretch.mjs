@@ -313,7 +313,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 	let state = {position: 0, rate: 1, semitones: 0, active: false, loop: null};
 	let commands = [], lastCommandId = -1, status = 'paused', needKey = '', closed = false, lastObservation = -Infinity;
 	let outputTimeline = [], presentedPosition = 0, sourceFailed = false, drain = null;
-	let renderedThroughFrame = null;
+	let renderedThroughFrame = null, hostFrame = null;
 	let outputObserver = null;
 	let historyObserver = null;
 	let metronome = null, pendingMetronome = null, click = null, previousOutput = null;
@@ -538,6 +538,12 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 		},
 		render(frame, output, input, wasm, inputLatency, outputLatency) {
 			if (closed) return;
+			// The host renders each callback once, but can leave the worklet clock
+			// unchanged: Chromium skips the update while the control thread holds
+			// the graph lock. A repeated frame is therefore the next quantum.
+			const repeated = frame === hostFrame;
+			hostFrame = frame;
+			if (repeated) frame = renderedThroughFrame;
 			// Host frame regressions must not consume source, controls or DSP state
 			// twice. The exclusive frontier is independent of optional history.
 			if (renderedThroughFrame !== null && frame < renderedThroughFrame) {
