@@ -78,9 +78,18 @@ An empty random-seek response or `seek start + returned samples` is not sufficie
 without that proof. The wrapper neither decodes files nor guarantees a decoder's
 format, timestamp, resampling or priming behavior.
 
-The worklet emits `need` with a bounded `range`, the current analysis `retain`
-ranges and `required`. At most one request remains outstanding until a window
-arrives or the worker reports failure. A worker must preserve `retain`, bound its
+The worklet emits `need` with a bounded `range`, the current `retain` ranges,
+`required` and `acceptedLoop`, the loop of that render quantum or `null`. A
+request stays outstanding until a window or EOF arrives or the worker reports
+failure, and no speculative request replaces it. A `required: true` request is
+input the current quantum could not read: it is sent at once, also while a
+speculative request is outstanding, which it replaces. The worker must then serve
+the required range first and may abandon the speculative read; a window from the
+abandoned read is still admitted if it arrives. A speculative read that fails
+needs no report: the outstanding request then stands until playback reaches that
+audio and asks for it as required. Reporting it with `read-failed` stops all
+requests until `retry`. Neither interrupts audio that is resident. A worker must
+preserve `retain`, bound its
 decode/read concurrency and release other windows before admitting replacements.
 `retain` is the mandatory analysis minimum, not an instruction to discard all
 other pages: keep useful future pages until capacity pressure requires eviction.
@@ -91,8 +100,23 @@ for incoming pages without repeatedly replacing imminent audio with distant
 prefetch. Workers may supply a smaller contiguous prefix of the requested gap;
 they must not extend it through an admitted window. Account for resident and
 in-flight buffers together before allocating or transferring the next page.
-An outstanding speculative request still requires a response or explicit failure;
-silently declining it prevents subsequent mandatory requests from progressing.
+An unanswered speculative request blocks later speculative requests, never a
+required one; every page behind it then arrives only once playback has run out
+of input.
+
+While a loop is accepted the horizon follows the loop, and the source just past
+the loop end is part of it: leaving the loop reads that source in the same
+quantum. The worklet requests it speculatively after everything the loop plays
+inside the horizon is resident, once the processing position is within the
+horizon of the loop end, and lists it in `retain` from then until the position
+wraps. It covers two analysis windows past the loop end (the lookahead of an exit
+at the end, and one window of playing time for the read that follows), or all the
+horizon a shorter loop leaves unused, and its frames come out of the horizon, so
+a loop longer than the horizon is prefetched two windows less far. A capacity
+whose horizon is not longer than two analysis windows holds no source past the
+loop; leaving such a loop next to its end waits for a required read. So does
+leaving a loop before that request was answered, for example right after a seek
+into it. A known source end at the loop end needs nothing.
 The worklet does not fetch URLs, decode media or retain the full source. On an
 unfulfilled required range it stops processing new input and calls the native
 DSP flush once. The resulting bounded pending output continues in `draining`
@@ -134,14 +158,24 @@ valid emitted source boundary and advances only while valid output is emitted,
 including a pending tail; it freezes after that tail.
 Processing positions wrap inside the accepted loop, including the analysis
 lookahead across its end and multiple wraps per quantum. The analysis lookback is
-the source that was processed, across every loop change. After `loop: null` it
+the source that was processed, across loop changes. After `loop: null` it
 remains the loop pass just played until the analysis window has moved past it,
 and after a loop is set during playback it remains the source before the loop
 until the first wrap. Neither change reads source outside the ranges already
 retained, so both continue without a gap, and `retain` lists every range of that
-window. A loop change accepted after the position passed the loop end, before it
-wrapped, continues from the wrapped position, as the same change one quantum
-later does: the lookahead already analysed held the loop start there.
+window. The lookback keeps the last 16 loop settings. More changes than that
+inside one lookback, which only control automation produces, read everything
+before the oldest kept setting under that setting: the output continues, with
+analysis input that differs from the played source for that lookback.
+A loop change accepted after the position passed the loop end, before it
+wrapped, continues from the wrapped position, including the fraction by which it
+passed the end, as the same change one quantum later does: the lookahead already
+analysed held the loop start there. This holds for `loop: null` too: an exit in
+that one quantum continues from the loop start, not past the loop end.
+The position wraps only under a loop that rendered a quantum. A loop command
+overtaken by a later command due in the same quantum processed nothing: it
+neither moves the position nor enters the lookback, and the same holds for the
+loop of a seek overtaken that way.
 After a seek, pause, underrun or forward frame gap the DSP holds no processed
 source, and the lookback follows the accepted loop: its end for a looped
 position, the preceding source otherwise. Output positions retain the

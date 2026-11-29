@@ -315,7 +315,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 	const source = createSource(spec);
 	spec = source.description;
 	let state = {position: 0, rate: 1, semitones: 0, active: false, loop: null};
-	let commands = [], lastCommandId = -1, status = 'paused', needKey = '', closed = false, lastObservation = -Infinity;
+	let commands = [], lastCommandId = -1, status = 'paused', needKey = '', needRequired = false, closed = false, lastObservation = -Infinity;
 	let outputTimeline = [], presentedPosition = 0, sourceFailed = false, drain = null;
 	let renderedThroughFrame = null, hostFrame = null;
 	let outputObserver = null;
@@ -326,11 +326,17 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 	// would place there: `consumed` counts the source frames processed since
 	// the loop setting last changed, and `trail` holds the settings before it,
 	// newest first, each with the position it stopped at. Without a trail the
-	// lookback follows the accepted loop, as after a seek.
-	let trail = [], consumed = Infinity;
+	// lookback follows the accepted loop, as after a seek. The trail keeps 16
+	// settings: more loop changes than that inside one lookback (control
+	// automation, not a person) read the oldest kept setting for everything
+	// before it. `primed` is false until the DSP has processed since its last
+	// reset; `settled` is the loop of the last rendered quantum, the one a
+	// position carried into the next quantum belongs to.
+	let trail = [], consumed = Infinity, primed = false, settled = null;
 	const forget = () => {
 		trail.length = 0;
 		consumed = Infinity;
+		primed = false;
 	};
 	const sameLoop = (a, b) => a === b || Boolean(a && b && a.start === b.start && a.end === b.end);
 	// Spans of the analysis window, each read under one loop setting.
@@ -457,11 +463,11 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 		try {
 			if (message.type === 'window') {
 				const receipt = source.add(message.generation, message.start, message.channels, message.endFrame);
-				needKey = '';
+				needKey = '', needRequired = false;
 				send('window-accepted', {requestId: message.requestId, ...receipt, lengthFrames: source.lengthFrames});
 			} else if (message.type === 'eof') {
 				const receipt = source.finish(message.generation, message.endFrame);
-				needKey = '';
+				needKey = '', needRequired = false;
 				send('eof-accepted', {requestId: message.requestId, ...receipt});
 			} else if (message.type === 'drop') {
 				const released = source.drop(message.generation, message.starts);
@@ -472,11 +478,11 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 				checkedCommand(message);
 			} else if (message.type === 'read-failed') {
 				sourceFailed = true;
-				needKey = '';
+				needKey = '', needRequired = false;
 				send('read-failed', {requestId: message.requestId, code: 'source_read_failed'});
 			} else if (message.type === 'retry') {
 				sourceFailed = false;
-				needKey = '';
+				needKey = '', needRequired = false;
 				send('retry-accepted', {requestId: message.requestId});
 			} else if (message.type === 'observe-history') {
 				if (!history || !validRequestId(message.requestId)) throw new RangeError('History unavailable or invalid request identity');
@@ -600,10 +606,14 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 			const applied = [];
 			while (commands.length && commands[0].atFrame <= frame) {
 				const command = commands.shift();
+				// The position wraps under the loop that rendered it. A loop
+				// overtaken by a later command in this quantum processed nothing
+				// and must not move it; neither must the loop of a seek.
 				const position = command.seek ? command.state.position
-					: !command.state.active ? presentedPosition : wrap(state.position, state.loop);
+					: !command.state.active ? presentedPosition : wrap(state.position, settled);
 				const previous = state;
 				state = {...command.state, position};
+				if (command.seek) settled = null;
 				if (command.seek || !state.active) {
 					click = previousOutput = null;
 					wasm._reset();
@@ -611,7 +621,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 					outputTimeline = [];
 					drain = null;
 					presentedPosition = position;
-				} else if (!sameLoop(previous.loop, state.loop)) {
+				} else if (primed && !sameLoop(previous.loop, state.loop)) {
 					// A setting that processed nothing leaves no audio behind it.
 					if (consumed > 0) {
 						trail.unshift({loop: previous.loop, position, consumed});
@@ -623,7 +633,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 				}
 				applied.push(command);
 			}
-			const loop = state.loop;
+			const loop = settled = state.loop;
 			const position = wrap(state.position, loop);
 			const active = state.active && (loop || source.lengthFrames === null || presentedPosition < source.lengthFrames);
 			let missing = null;
@@ -691,6 +701,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 				}
 				state.position = position + output[0].length * state.rate;
 				consumed += output[0].length * state.rate;
+				primed = true;
 				// Settings behind the whole lookback can no longer be read.
 				let behind = consumed, kept = 0;
 				while (kept < trail.length && behind < input[0].length - inputLatency) behind += trail[kept++].consumed;
@@ -699,16 +710,31 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 			// Leave room for a complete incoming page as well as mandatory
 			// analysis history. Filling the entire remaining horizon causes
 			// distant speculative pages to repeatedly evict imminent input.
-			const needed = missing || (active ? source.missing(position + inputLatency,
-				Math.max(1, Math.min(spec.sampleRate, Math.floor((spec.capacityFrames - input[0].length - 2) / 2))), loop) : null);
-			if (needed && !sourceFailed) {
-				const key = needed.start + ':' + needed.end;
-				if (!needKey) {
-					needKey = key;
-					send('need', {range: needed, renderFrame: frame, processingSourceFrame: position,
-						required: Boolean(missing), retain: analysis(position, loop, input[0].length, inputLatency)
-							.flatMap(span => source.ranges(span.start, span.count + 1, span.loop))});
-				}
+			const horizon = Math.max(1, Math.min(spec.sampleRate, Math.floor((spec.capacityFrames - input[0].length - 2) / 2)));
+			// Leaving a loop reads the source past its end in the same quantum,
+			// so that source belongs to what a loop needs: two analysis windows,
+			// the lookahead of an exit at the end and time for the read that
+			// follows it, or whatever the horizon has left after a shorter loop.
+			// Its frames come out of the horizon. It is requested after
+			// everything the loop itself plays inside that horizon, once the
+			// position is that close to the loop end, and retained until it wraps.
+			const room = horizon - 2 * input[0].length;
+			const exit = active && loop && room > 0 && loop.end - position <= room + inputLatency
+				? Math.max(2 * input[0].length, horizon - Math.ceil(loop.end - loop.start)) : 0;
+			let needed = missing || (active ? source.missing(position + inputLatency, loop && room > 0 ? room : horizon, loop) : null);
+			if (!needed && exit) {
+				needed = source.missing(loop.end, exit, null);
+				if (needed) needed.end = Math.min(needed.end, Math.max(needed.start + 1, Math.floor(loop.end) + exit));
+			}
+			// A required request overtakes an outstanding speculative one, which
+			// the worker may then abandon. Nothing else replaces a request.
+			if (needed && !sourceFailed && (!needKey || (missing && !needRequired))) {
+				needKey = needed.start + ':' + needed.end;
+				needRequired = Boolean(missing);
+				send('need', {range: needed, renderFrame: frame, processingSourceFrame: position, acceptedLoop: loop,
+					required: needRequired, retain: analysis(position, loop, input[0].length, inputLatency)
+						.flatMap(span => source.ranges(span.start, span.count + 1, span.loop))
+						.concat(exit ? source.ranges(loop.end, exit, null) : [])});
 			}
 			const observation = {renderFrame: frame, renderedThroughFrame: frame + output[0].length,
 				validFrom, validTo, sourceFrame, nextSourceFrame: presentedPosition,
