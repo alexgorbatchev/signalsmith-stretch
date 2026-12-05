@@ -195,9 +195,14 @@ test('a loop that replaces another keeps both played passes behind the position'
 		const all = await needs(h);
 		assert.deepEqual(all.filter(need => need.required), []);
 		assert.deepEqual(all[0].range, {start: 110000, end: 310000});
-		assert.ok(all[0].retain.length > 2);
-		for (const range of all[0].retain) assert.ok(range.start >= 96000 && range.end <= 110000 && range.end > range.start);
-		assert.ok(all[0].retain.filter(range => range.end <= 97000).length > 1);
+		const retained = all[0].retain;
+		assert.equal(retained[0].start, first.start);
+		assert.ok(retained.some(range => range.start < first.end && range.end >= first.end));
+		assert.ok(retained.at(-1).end > first.end);
+		for (const [index, range] of retained.entries()) {
+			assert.ok(range.end <= 110000 && range.end > range.start);
+			if (index > 0) assert.ok(range.start > retained[index - 1].end);
+		}
 	} finally { h.close(); }
 });
 

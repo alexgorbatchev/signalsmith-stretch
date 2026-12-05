@@ -87,7 +87,8 @@ other pages: keep useful future pages until capacity pressure requires eviction.
 The speculative horizon uses half of the capacity remaining after analysis
 history. A missing page may extend beyond that horizon, bounded by half the source
 capacity, the next admitted window and the source/loop boundary. Under a loop
-the horizon wraps inside the loop and never reaches past its end. This leaves room
+the speculative horizon wraps inside the accepted loop. Required reads can include
+source outside those bounds. The limited horizon leaves room
 for incoming pages without repeatedly replacing imminent audio with distant
 prefetch. Workers may supply a smaller contiguous prefix of the requested gap;
 they must not extend it through an admitted window. Account for resident and
@@ -134,38 +135,36 @@ loop changes and rate changes retain DSP history.
 valid emitted source boundary and advances only while valid output is emitted,
 including a pending tail; it freezes after that tail.
 Processing positions wrap inside the accepted loop, including the analysis
-lookahead across its end and multiple wraps per quantum. The analysis lookback is
-the source that was processed, across loop changes. After `loop: null` it
-remains the loop pass just played until the analysis window has moved past it,
-and after a loop is set during playback it remains the source before the loop
-until the first wrap. The lookback therefore never needs source that playback
-did not already read: an exit does not read the source before the loop start,
-and `retain` lists every range of the window.
-The lookahead is not covered by this. It follows the accepted loop of each
-quantum, so `loop: null` reads the source past the loop end in the quantum that
-accepts it whenever the processing position is within one input latency of the
-loop end, which is every position of a loop shorter than that. A looping
-transport neither requests that source nor lists it in `retain`. When it is not
-resident, the exit is an unfulfilled required range like any other: one
-`required` request, the pending tail drains, and the output is silent until the
-window arrives and the DSP has primed again, about one output latency. An
-application that wants those exits to continue keeps the source past the loop
-end resident itself: one input latency of it, plus what plays before its next
-read arrives. A loop change continues without a gap only when every range of
-its analysis window is resident in that quantum; nothing more is promised.
-The lookback keeps the last 16 loop settings. More changes than that inside one
-lookback, which only control automation produces, read everything before the
-oldest kept setting under that setting: the analysis input then differs from
-the played source for that lookback, and it still has to be resident.
+lookahead across its end and multiple wraps per quantum. The analysis lookback
+follows the source that was processed. Each previous loop setting ages out as
+the position advances by enough source frames to move it out of the window.
+When the entire lookback followed the loop, `loop: null` keeps reading the
+played loop in that lookback and introduces no read before the loop start.
+`retain` covers the analysis window and can include ranges under earlier loop
+settings.
+
+Forward input follows the accepted loop of each quantum. On exit close to the
+loop end, the input latency and fractional interpolation can require source
+past the loop end, up to known EOF. A loop change continues without a gap if
+the required input is resident. With missing input the pending tail drains
+and the DSP primes again once data is available. An outstanding read can
+delay the required request, and partial replies may require more requests.
+An application can avoid that interruption by keeping the continuation
+resident through the exit and until its next read arrives.
+
+The lookback keeps the last 16 loop settings. If more changes fit within one
+lookback, the DSP reads the part before the oldest retained setting under
+that setting. That approximates the played source and still requires the
+resulting input ranges to be resident.
 A loop change accepted after the position passed the loop end, before it
 wrapped, continues from the wrapped position, including the fraction by which it
 passed the end, as the same change one quantum later does: the lookahead already
 analysed held the loop start there. This holds for `loop: null` too: an exit in
 that one quantum continues from the loop start, not past the loop end.
-The position wraps only under a loop that rendered a quantum. A loop command
-overtaken by a later command due in the same quantum processed nothing: it
-neither moves the position nor enters the lookback, and the same holds for the
-loop of a seek overtaken that way.
+When applying a control, only the loop under which the DSP last advanced the
+current position can wrap it. A loop accepted while paused, or one overtaken by
+another control in the same quantum, does not own that position. A reset
+discards this ownership when it restores the last presented boundary.
 After a seek, pause, underrun or forward frame gap the DSP holds no processed
 source, and the lookback follows the accepted loop: its end for a looped
 position, the preceding source otherwise. Output positions retain the

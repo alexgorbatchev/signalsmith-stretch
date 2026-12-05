@@ -330,13 +330,24 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 	// settings: more loop changes than that inside one lookback (control
 	// automation, not a person) read the oldest kept setting for everything
 	// before it. `primed` is false until the DSP has processed since its last
-	// reset; `settled` is the loop of the last rendered quantum, the one a
-	// position carried into the next quantum belongs to.
-	let trail = [], consumed = Infinity, primed = false, settled = null;
+	// reset; `processingLoop` belongs to the position advanced by that DSP.
+	let trail = [], consumed = Infinity, primed = false, processingLoop = null;
 	const forget = () => {
 		trail.length = 0;
 		consumed = Infinity;
 		primed = false;
+		processingLoop = null;
+	};
+	const retainedRanges = spans => {
+		const ranges = spans.flatMap(span => source.ranges(span.start, span.count + 1, span.loop));
+		ranges.sort((a, b) => a.start - b.start);
+		const merged = [];
+		for (const range of ranges) {
+			const previous = merged.at(-1);
+			if (previous && range.start <= previous.end) previous.end = Math.max(previous.end, range.end);
+			else merged.push(range);
+		}
+		return merged;
 	};
 	const sameLoop = (a, b) => a === b || Boolean(a && b && a.start === b.start && a.end === b.end);
 	// Spans of the analysis window, each read under one loop setting.
@@ -610,10 +621,9 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 				// overtaken by a later command in this quantum processed nothing
 				// and must not move it; neither must the loop of a seek.
 				const position = command.seek ? command.state.position
-					: !command.state.active ? presentedPosition : wrap(state.position, settled);
+					: !command.state.active ? presentedPosition : wrap(state.position, processingLoop);
 				const previous = state;
 				state = {...command.state, position};
-				if (command.seek) settled = null;
 				if (command.seek || !state.active) {
 					click = previousOutput = null;
 					wasm._reset();
@@ -633,7 +643,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 				}
 				applied.push(command);
 			}
-			const loop = settled = state.loop;
+			const loop = state.loop;
 			const position = wrap(state.position, loop);
 			const active = state.active && (loop || source.lengthFrames === null || presentedPosition < source.lengthFrames);
 			let missing = null, spans = null;
@@ -699,6 +709,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 					validTo = present(frame, output[0].length, validFrom, outputSegments);
 				}
 				state.position = position + output[0].length * state.rate;
+				processingLoop = loop;
 				consumed += output[0].length * state.rate;
 				primed = true;
 				// Settings behind the whole lookback can no longer be read.
@@ -717,8 +728,7 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 					needKey = key;
 					send('need', {range: needed, renderFrame: frame, processingSourceFrame: position,
 						// The window this quantum read, or the one a reset DSP reads next.
-						required: Boolean(missing), retain: (spans && !missing ? spans : analysis(position, loop, input[0].length, inputLatency))
-							.flatMap(span => source.ranges(span.start, span.count + 1, span.loop))});
+						required: Boolean(missing), retain: retainedRanges(spans && !missing ? spans : analysis(position, loop, input[0].length, inputLatency))});
 				}
 			}
 			const observation = {renderFrame: frame, renderedThroughFrame: frame + output[0].length,

@@ -128,10 +128,7 @@ for (const sampleRate of [44100, 48000]) {
 			// Read as the pass just played and the unlooped source after it, the
 			// ranges cover the window around the position once, with nothing more.
 			const first = Math.floor(need.processingSourceFrame + player.h.wasm._inputLatency() - player.h.history);
-			const covered = need.retain.map(range => [range.start, range.end]).sort((a, b) => a[0] - b[0]);
-			assert.equal(covered[0][0], first);
-			assert.equal(Math.max(...covered.map(range => range[1])), first + player.h.history + 1);
-			for (let index = 1; index < covered.length; ++index) assert.ok(covered[index][0] <= covered[index - 1][1]);
+			assert.deepEqual(need.retain, [{start: first, end: first + player.h.history + 1}]);
 		} finally { player.h.close(); }
 	});
 
@@ -162,6 +159,41 @@ for (const sampleRate of [44100, 48000]) {
 		assert.deepEqual(burst.positions, direct.positions);
 		assert.deepEqual(burst.output, direct.output);
 		assert.deepEqual(burst.needs, []);
+	});
+
+	test(`exiting a loop accepted during pause resumes at the held frame at ${sampleRate} Hz`, async () => {
+		const h = await openHarness(specFor(sampleRate));
+		try {
+			await h.send('window', {start: 0, channels: [source]}, 'window-accepted');
+			await command(h, 1, {position: 48000, active: true});
+			for (let block = 0; block < 100; ++block) h.render();
+			await command(h, 2, {active: false});
+			h.render();
+			await command(h, 3, {loop: {start: 120000.375, end: 132000.625}});
+			h.render();
+		await h.flush();
+		const held = h.messages.findLast(message => message.type === 'applied').nextSourceFrame;
+			await command(h, 4, {active: true, loop: null});
+			h.render();
+			assert.equal(h.lastRender.observation.processingSourceFrame, held);
+		} finally { h.close(); }
+	});
+
+	test(`exiting after a host frame gap starts from the last presented frame at ${sampleRate} Hz`, async () => {
+		const h = await openHarness(specFor(sampleRate));
+		try {
+			await h.send('window', {start: 0, channels: [source]}, 'window-accepted');
+			const loop = {start: 96000.375, end: 108000.625};
+			await command(h, 1, {position: loop.start, active: true, loop});
+			for (let block = 0; block < 100; ++block) h.render();
+			await command(h, 2, {loop: {start: 120000.375, end: 132000.625}});
+			h.render();
+			const held = h.lastRender.observation.nextSourceFrame;
+			const afterGap = h.frame + 128;
+			await h.send('command', {command: {id: 3, atFrame: afterGap, loop: null}}, 'queued');
+			h.render(afterGap);
+			assert.equal(h.lastRender.observation.processingSourceFrame, held);
+		} finally { h.close(); }
 	});
 
 	test(`the loop of a seek overtaken in its quantum leaves no lookback behind at ${sampleRate} Hz`, async () => {
