@@ -251,7 +251,6 @@ declare namespace SignalsmithStretch {
     required: boolean;
     renderFrame: number;
     processingSourceFrame: number;
-    acceptedLoop: ILoop | null;
   }
 
   interface IReadyMessage extends IMessageIdentity {

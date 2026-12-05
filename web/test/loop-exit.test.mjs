@@ -174,7 +174,7 @@ test('a loop that replaces another keeps both played passes behind the position'
 	const source = noise(400000, 9), h = await openHarness(specFor(48000));
 	const first = {start: 96000, end: 97000}, second = {start: 96000, end: 96500};
 	try {
-		await h.send('window', {start: 96000, channels: [source.slice(96000, 146000)]}, 'window-accepted');
+		await h.send('window', {start: 96000, channels: [source.slice(96000, 110000)]}, 'window-accepted');
 		await command(h, 1, 0, {position: 96000, active: true, loop: first});
 		for (let block = 0; block < 60; ++block) h.render();
 		// Seventeen loop settings in a row exceed the retained trail; each
@@ -194,9 +194,9 @@ test('a loop that replaces another keeps both played passes behind the position'
 		// and retains every loop pass still inside the analysis window.
 		const all = await needs(h);
 		assert.deepEqual(all.filter(need => need.required), []);
-		assert.deepEqual(all[0].range, {start: 146000, end: 346000});
+		assert.deepEqual(all[0].range, {start: 110000, end: 310000});
 		assert.ok(all[0].retain.length > 2);
-		for (const range of all[0].retain) assert.ok(range.start >= 96000 && range.end <= 146000 && range.end > range.start);
+		for (const range of all[0].retain) assert.ok(range.start >= 96000 && range.end <= 110000 && range.end > range.start);
 		assert.ok(all[0].retain.filter(range => range.end <= 97000).length > 1);
 	} finally { h.close(); }
 });
