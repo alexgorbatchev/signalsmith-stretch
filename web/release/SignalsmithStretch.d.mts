@@ -140,6 +140,11 @@ declare namespace SignalsmithStretch {
     enabled: boolean;
   }
 
+  interface IDeferMessage extends IMessageIdentity {
+    type: "defer";
+    renderFrame: number;
+  }
+
   interface IReadFailedMessage extends IMessageIdentity {
     type: "read-failed";
   }
@@ -194,7 +199,7 @@ declare namespace SignalsmithStretch {
     type: "history-cancelled";
   }
 
-  type WorkerMessage = IWindowMessage | IEofMessage | IDropMessage | ICommandMessage | IReadFailedMessage | IRetryMessage | IObserveOutputMessage | IObserveHistoryMessage | ICancelObserveHistoryMessage | IMetronomeMessage;
+  type WorkerMessage = IWindowMessage | IEofMessage | IDropMessage | ICommandMessage | IDeferMessage | IReadFailedMessage | IRetryMessage | IObserveOutputMessage | IObserveHistoryMessage | ICancelObserveHistoryMessage | IMetronomeMessage;
 
   interface IOutputSegment {
     fromFrame: number;
@@ -291,6 +296,10 @@ declare namespace SignalsmithStretch {
     code: string;
   }
 
+  interface IDeferAcceptedMessage extends IMessageIdentity {
+    type: "defer-accepted";
+  }
+
   interface IFailureMessage extends IMessageIdentity {
     type: "read-failed";
     code: "source_read_failed";
@@ -301,7 +310,7 @@ declare namespace SignalsmithStretch {
   }
 
   type WorkletMessage = IStateMessage | IAppliedMessage | INeedMessage | IReadyMessage | IAcceptedMessage
-    | IEofAcceptedMessage | IReleasedMessage | IClosedMessage | IQueuedMessage | IRejectedMessage | IFailureMessage
+    | IEofAcceptedMessage | IReleasedMessage | IClosedMessage | IQueuedMessage | IRejectedMessage | IDeferAcceptedMessage | IFailureMessage
     | IRetriedMessage | IOutputObservationMessage | IObservationQueuedMessage | IOutputHistoryMessage
     | IHistoryQueuedMessage | IHistoryCancelledMessage | IMetronomeQueuedMessage | IMetronomeAcceptedMessage;
 }

@@ -56,6 +56,15 @@ function createWindowedSource(spec) {
 		description,
 		starts() { return windows.map(window => window.start); },
 		get residentFrames() { return residentFrames; },
+		availableOutside(ranges) {
+			let available = description.capacityFrames - residentFrames;
+			for (const window of windows) {
+				if (!ranges.some(range => range.start < window.end && range.end > window.start)) {
+					available += window.end - window.start;
+				}
+			}
+			return available;
+		},
 		get lengthFrames() { return lengthFrames; },
 		get provenFrames() { return provenFrames; },
 		finish(generation, endFrame) {
@@ -314,7 +323,8 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 	const source = createSource(spec);
 	spec = source.description;
 	let state = {position: 0, rate: 1, semitones: 0, active: false, loop: null};
-	let commands = [], lastCommandId = -1, status = 'paused', needKey = '', closed = false, lastObservation = -Infinity;
+	let commands = [], lastCommandId = -1, status = 'paused', needState = 'idle', needFrame = -1, closed = false, lastObservation = -Infinity;
+	let availableAtNeed = 0;
 	let outputTimeline = [], presentedPosition = 0, sourceFailed = false, drain = null;
 	let renderedThroughFrame = null, hostFrame = null;
 	let outputObserver = null;
@@ -473,11 +483,11 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 		try {
 			if (message.type === 'window') {
 				const receipt = source.add(message.generation, message.start, message.channels, message.endFrame);
-				needKey = '';
+				needState = 'idle';
 				send('window-accepted', {requestId: message.requestId, ...receipt, lengthFrames: source.lengthFrames});
 			} else if (message.type === 'eof') {
 				const receipt = source.finish(message.generation, message.endFrame);
-				needKey = '';
+				needState = 'idle';
 				send('eof-accepted', {requestId: message.requestId, ...receipt});
 			} else if (message.type === 'drop') {
 				const released = source.drop(message.generation, message.starts);
@@ -486,13 +496,17 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 				checkedMetronome(message);
 			} else if (message.type === 'command') {
 				checkedCommand(message);
+			} else if (message.type === 'defer') {
+				if (!Number.isSafeInteger(message.renderFrame) || message.renderFrame < 0) throw new RangeError('Invalid need frame');
+				if (needState === 'speculative' && message.renderFrame === needFrame) needState = 'deferred';
+				send('defer-accepted', {requestId: message.requestId});
 			} else if (message.type === 'read-failed') {
 				sourceFailed = true;
-				needKey = '';
+				needState = 'idle';
 				send('read-failed', {requestId: message.requestId, code: 'source_read_failed'});
 			} else if (message.type === 'retry') {
 				sourceFailed = false;
-				needKey = '';
+				needState = 'idle';
 				send('retry-accepted', {requestId: message.requestId});
 			} else if (message.type === 'observe-history') {
 				if (!history || !validRequestId(message.requestId)) throw new RangeError('History unavailable or invalid request identity');
@@ -721,13 +735,17 @@ function createWindowedTransport(createSource, spec, port, createHistory) {
 			// distant speculative pages to repeatedly evict imminent input.
 			const needed = missing || (active ? source.missing(position + inputLatency,
 				Math.max(1, Math.min(spec.sampleRate, Math.floor((spec.capacityFrames - input[0].length - 2) / 2))), loop) : null);
-			if (needed && !sourceFailed) {
-				const key = needed.start + ':' + needed.end;
-				if (!needKey) {
-					needKey = key;
-					send('need', {range: needed, renderFrame: frame, processingSourceFrame: position,
-						// The window this quantum read, or the one a reset DSP reads next.
-						required: Boolean(missing), retain: retainedRanges(spans && !missing ? spans : analysis(position, loop, input[0].length, inputLatency))});
+			const required = Boolean(missing);
+			// A full analysis window can defer speculation. Try again when PCM can be released, or when the gap is due.
+			if (needed && !sourceFailed && (needState === 'idle' || needState === 'deferred')) {
+				// The window this quantum read, or the one a reset DSP reads next.
+				const retain = retainedRanges(spans && !missing ? spans : analysis(position, loop, input[0].length, inputLatency));
+				const available = required ? 0 : source.availableOutside(retain);
+				if (needState === 'idle' || required || available > availableAtNeed) {
+					needState = required ? 'required' : 'speculative';
+					needFrame = frame;
+					availableAtNeed = available;
+					send('need', {range: needed, renderFrame: frame, processingSourceFrame: position, required, retain});
 				}
 			}
 			const observation = {renderFrame: frame, renderedThroughFrame: frame + output[0].length,

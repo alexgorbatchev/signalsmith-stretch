@@ -37,6 +37,15 @@ function createWindowedSource(spec) {
 		description,
 		starts() { return windows.map(window => window.start); },
 		get residentFrames() { return residentFrames; },
+		availableOutside(ranges) {
+			let available = description.capacityFrames - residentFrames;
+			for (const window of windows) {
+				if (!ranges.some(range => range.start < window.end && range.end > window.start)) {
+					available += window.end - window.start;
+				}
+			}
+			return available;
+		},
 		get lengthFrames() { return lengthFrames; },
 		get provenFrames() { return provenFrames; },
 		finish(generation, endFrame) {

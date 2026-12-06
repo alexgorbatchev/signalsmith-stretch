@@ -39,6 +39,7 @@ messages carry the source's `generation` and a caller-owned `requestId`.
 | `eof` | exact exclusive `endFrame` | `eof-accepted` with exact `lengthFrames` |
 | `drop` | `starts: number[]` | `released` with transferred buffers |
 | `command` | `command` | `queued`, then `applied` at a render quantum |
+| `defer` | speculative need's `renderFrame` | `defer-accepted` |
 | `read-failed` | none | `read-failed` with `source_read_failed` |
 | `retry` | none | `retry-accepted` |
 
@@ -79,8 +80,9 @@ without that proof. The wrapper neither decodes files nor guarantees a decoder's
 format, timestamp, resampling or priming behavior.
 
 The worklet emits `need` with a bounded `range`, the current analysis `retain`
-ranges and `required`. At most one request remains outstanding until a window
-arrives or the worker reports failure. A worker must preserve `retain`, bound its
+ranges and `required`. The worklet lets one request remain outstanding until a
+window arrives or the worker reports EOF, failure or a speculative deferral.
+A worker must preserve `retain`, bound its
 decode/read concurrency and release other windows before admitting replacements.
 `retain` is the mandatory analysis minimum, not an instruction to discard all
 other pages: keep useful future pages until capacity pressure requires eviction.
@@ -93,8 +95,11 @@ for incoming pages without repeatedly replacing imminent audio with distant
 prefetch. Workers may supply a smaller contiguous prefix of the requested gap;
 they must not extend it through an admitted window. Account for resident and
 in-flight buffers together before allocating or transferring the next page.
-An outstanding speculative request still requires a response or explicit failure;
-silently declining it prevents subsequent mandatory requests from progressing.
+A worker can reply with `defer` when retained audio fills its budget and a
+speculative request cannot fit. The worklet then skips speculative requests
+until more PCM can be released outside the current analysis ranges, another
+window arrives, or missing input becomes required. A required request cannot be deferred. Late deferrals that no longer match the pending
+speculative request have no effect.
 The worklet does not fetch URLs, decode media or retain the full source. On an
 unfulfilled required range it stops processing new input and calls the native
 DSP flush once. The resulting bounded pending output continues in `draining`

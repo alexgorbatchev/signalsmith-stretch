@@ -429,3 +429,122 @@ test('an authoritative empty EOF ends without claiming audible source frames', a
 		assert.equal(h.messages.some(message => message.type === 'need'), false);
 	} finally { h.close(); }
 });
+
+test('deferring speculation lets required loop input render with a full PCM budget', async () => {
+	const capacityFrames = 96000, pageFrames = 24000;
+	const h = await openHarness({...spec, capacityFrames, lengthFrames: null});
+	try {
+		for (const start of [0, 24000, 96000, 120000]) {
+			await h.send('window', {start, channels: [sine(pageFrames, 440, start)]}, 'window-accepted');
+		}
+		const loop = {start: 23750, end: 120256};
+		await h.send('command', {command: {id: 1, atFrame: h.frame, position: loop.start,
+			active: true, loop}}, 'queued');
+		h.render();
+		await h.flush();
+		const requests = () => h.messages.filter(message => message.type === 'need');
+		const [first] = requests();
+		assert.equal(first.required, false);
+		assert.equal(first.range.start, 48000);
+		assert.equal(h.transport.source.residentFrames, capacityFrames);
+
+		// A primed window can retire a pending speculative request before the worker answers it.
+		await h.send('drop', {starts: [120000]}, 'released');
+		await h.send('window', {start: 120000, channels: [sine(pageFrames, 440, 120000)]}, 'window-accepted');
+		h.render();
+		await h.flush();
+		assert.equal(requests().length, 2);
+		const speculative = requests()[1];
+		assert.equal(speculative.required, false);
+		assert.ok(speculative.renderFrame > first.renderFrame);
+		await h.send('defer', {renderFrame: first.renderFrame}, 'defer-accepted');
+		// The stale answer must not retire the second request, even after its range becomes required.
+		for (let block = 0; block < 240; ++block) h.render();
+		await h.flush();
+		assert.equal(requests().length, 2);
+		assert.equal(h.messages.filter(message => message.type === 'state').at(-1).status, 'underrun');
+
+		await h.send('defer', {renderFrame: speculative.renderFrame}, 'defer-accepted');
+		for (let block = 0; block < 10; ++block) h.render();
+		await h.flush();
+		assert.equal(requests().length, 3);
+		const required = requests()[2];
+		assert.equal(required.required, true);
+		assert.equal(required.range.start, speculative.range.start);
+		await h.send('defer', {renderFrame: required.renderFrame}, 'defer-accepted');
+		h.render();
+		await h.flush();
+		assert.equal(requests().length, 3);
+
+		await h.send('drop', {starts: [120000]}, 'released');
+		await h.send('window', {start: required.range.start, channels: [sine(pageFrames, 440, required.range.start)]}, 'window-accepted');
+		let audibleEnergy = 0;
+		for (let block = 0; block < 50; ++block) audibleEnergy += energy(h.render()[0]);
+		assert.ok(audibleEnergy > .1);
+		assert.equal(h.lastRender.observation.status, 'playing');
+		assert.equal(h.transport.source.residentFrames, capacityFrames);
+	} finally { h.close(); }
+});
+
+test('a deferred loop prefetch resumes once analysis releases a page, before playback reaches the gap', async () => {
+	const capacityFrames = 96000, pageFrames = 24000;
+	const h = await openHarness({...spec, capacityFrames, lengthFrames: null});
+	try {
+		for (const start of [0, 24000, 96000, 120000]) {
+			await h.send('window', {start, channels: [sine(pageFrames, 440, start)]}, 'window-accepted');
+		}
+		const loop = {start: 23750, end: 120256};
+		await h.send('command', {command: {id: 1, atFrame: h.frame, position: loop.start,
+			active: true, loop}}, 'queued');
+		h.render();
+		await h.flush();
+		const requests = () => h.messages.filter(message => message.type === 'need');
+		const [first] = requests();
+		assert.equal(first.required, false);
+		assert.equal(first.range.start, 48000);
+		assert.equal(h.transport.source.availableOutside(first.retain), 0);
+		await h.send('defer', {renderFrame: first.renderFrame}, 'defer-accepted');
+
+		for (let block = 0; block < 10; ++block) h.render();
+		await h.flush();
+		assert.equal(requests().length, 1, 'a still-pinned budget must not reissue speculative requests');
+		for (let block = 0; block < 40 && requests().length === 1; ++block) {
+			h.render();
+			await h.flush();
+		}
+		assert.equal(requests().length, 2);
+		const resumed = requests()[1];
+		assert.deepEqual(resumed.range, first.range);
+		assert.equal(resumed.required, false);
+		assert.ok(h.transport.source.availableOutside(resumed.retain) >= pageFrames);
+		const resident = [0, 24000, 96000, 120000];
+		const supply = async need => {
+			const distance = start => start >= loop.end || start + pageFrames <= loop.start ? Infinity
+				: (Math.max(loop.start, start) - need.processingSourceFrame + loop.end - loop.start) % (loop.end - loop.start);
+			const disposable = resident.filter(start =>
+				!need.retain.some(range => range.start < start + pageFrames && range.end > start))
+				.sort((a, b) => distance(b) - distance(a))[0];
+			assert.notEqual(disposable, undefined);
+			await h.send('drop', {starts: [disposable]}, 'released');
+			resident.splice(resident.indexOf(disposable), 1);
+			const length = Math.min(pageFrames, need.range.end - need.range.start);
+			const receipt = await h.send('window', {start: need.range.start, channels: [sine(length, 440, need.range.start)]}, 'window-accepted');
+			assert.ok(receipt.residentFrames <= capacityFrames);
+			resident.push(need.range.start);
+		};
+		await supply(resumed);
+
+		// Cover the original hole. Reaching it must leave the native output playing at every quantum.
+		let received = requests().length;
+		for (let block = 0; block < 550 && h.lastRender.observation.processingSourceFrame < 90000; ++block) {
+			h.render();
+			assert.equal(h.lastRender.observation.status, 'playing', `at ${h.lastRender.observation.processingSourceFrame}, resident ${resident}`);
+			assert.equal(h.lastRender.validFrom, Math.max(0, h.wasm._outputLatency() - h.lastRender.observation.renderFrame));
+			assert.equal(h.lastRender.validTo, 128);
+			await h.flush();
+			for (const need of requests().slice(received)) await supply(need);
+			received = requests().length;
+		}
+		assert.ok(h.lastRender.observation.processingSourceFrame >= 90000);
+	} finally { h.close(); }
+});
