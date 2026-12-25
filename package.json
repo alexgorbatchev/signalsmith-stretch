@@ -55,7 +55,7 @@
     "test:coverage": "mcr --config scripts/coverage.config.mjs test web/test/*.test.mjs"
   },
   "devDependencies": {
-    "monocart-coverage-reports": "3.2.0",
-    "typescript": "7.1.0-beta"
+    "monocart-coverage-reports": "3.3.3",
+    "typescript": "7.1.2"
   }
 }
